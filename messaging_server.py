@@ -308,6 +308,8 @@ def handle_send(req: Request) -> dict:
     (check_envelope), then queues it for the recipient to collect later. The
     server only relays the envelope; it cannot read an encrypted message."""
 
+    print("DEBUG: RECEIVED", req.body)
+
     caller = get_caller(req)
     envelope = req.body
     check_envelope(caller, envelope)
@@ -317,6 +319,7 @@ def handle_send(req: Request) -> dict:
             raise APIError(404, "unknown recipient")
         MAILBOXES[recipient].append(envelope)
     return {"status": "queued"}
+
 
 
 def handle_receive(req: Request) -> dict:
