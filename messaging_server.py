@@ -235,7 +235,14 @@ def get_caller(req: Request) -> str:
     #    fails, raise APIError(401). You may add endpoints to ROUTES if your
     #    design needs them.
 
-    raise NotImplementedError("TODO: get_caller")
+    #raise NotImplementedError("TODO: get_caller")
+    claimed = req.headers.get("X-Client-Id")
+    if not claimed:
+        raise APIError(401, "missing X-Client-Id")
+    with LOCK:
+        if claimed not in USERS:
+            raise APIError(401, "unknown caller")
+    return claimed
 
 
 # ===========================================================================
