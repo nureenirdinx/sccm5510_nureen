@@ -160,35 +160,31 @@ class MessagingClient:
                 json.dump(self.state, f)
             os.replace(tmp, self.state_path)
 
-    def _request(self, method: str, path: str, body: dict = None, authenticated: bool = True) -> dict:
-        """Send a request to the server and return its JSON reply. This is how
-        all your client-server messages are sent (/register, /lookup, /send,
-        /receive). It calls your auth_headers function to prove who you are (unless
-        authenticated=False, used for registration) and server_options to
-        protect the connection. Raises ServerError if the server replies with
-        an error."""
+    def _request(self, method: str, path: str, body: dict = None,
+                 authenticated: bool = True) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else b""
         headers = {"Content-Type": "application/json"} if data else {}
         if authenticated:
-            headers.update(self.auth_headers(method, path, data))
-        resp = self.http.request(method, self.server_url + path, data=data or None, headers=headers,
+            ah = self.auth_headers(method, path, data)
+            if not isinstance(ah, dict):
+                raise SecurityError(f"auth_headers returned {type(ah).__name__}, expected dict")
+            headers.update(ah)
+        resp = self.http.request(method, self.server_url + path,
+                                 data=data or None, headers=headers,
                                  timeout=10, **self.server_options())
-
         try:
-            data = resp.json()
+            reply = resp.json()
         except ValueError:
-            data = {"error": resp.text[:200]}
+            reply = {"error": resp.text[:200]}
         if resp.status_code != 200:
-            raise ServerError(resp.status_code, data.get("error", "unknown error"))
-        return data
+            raise ServerError(resp.status_code, reply.get("error", "unknown error"))
+        return reply
+        
+    # ------------------------------------------------------------------
+    # Task 1 — keys
+    # ------------------------------------------------------------------
 
-    # ----------------------------------------------------------------------
-    # TODO: Create the client's long-term keys and ID in function create_identity
-    # This is necessary to complete protocol flow step 1. 
-    # You must also complete a function load_keys, which will convert stored keys
-    # back into a key object. 
-    # ----------------------------------------------------------------------
-
+    
     def create_identity(self, name: str) -> None:
         sign_priv = Ed25519PrivateKey.generate()
         agree_priv = X25519PrivateKey.generate()
@@ -247,52 +243,33 @@ class MessagingClient:
 
 
     def server_options(self) -> dict:
-        """
-        Return extra keyword arguments passed to requests on EVERY request,
-        telling it how to check it is talking to the genuine server. Return {}
-        if you need none.
+        if self.insecure:
+            return {}
+        return {"verify": SERVER_CERT_FILE}
 
-        Do NOT turn verification off (e.g. verify=False): the connection would
-        still be encrypted, but the client could no longer tell the real server
-        from an impostor. 
+    # ------------------------------------------------------------------
+    # Task 5 — signed requests (client side)
+    # ------------------------------------------------------------------
 
-        # 1. Work out what your client needs to trust the server. 
-        #    This is likely to include files or details written by the server to the current working
-        #    directory in setup_server_security.
+     def auth_headers(self, method: str, path: str, body: bytes) -> dict:
+        if self.insecure:
+            # Insecure: only claim identity, no proof (enables Attack A/E demos).
+            return {"X-Client-Id": self.client_id}
 
-        # 2. Return the option that points requests at it, for example a dict like {"verify": "<the file name>"}. 
-        #    Return {} if your design needs nothing extra.
-        #raise NotImplementedError("TODO: server_options")
-        """
-        return {}
+        ts = str(int(time.time()))
+        nonce = os.urandom(16)
+        signed = encode_fields("auth-v1", method, path, ts, nonce, body)
+        sig = self.sign_priv.sign(signed)
 
-    def auth_headers(self, method: str, path: str, body: bytes) -> dict:
-        """
-        Return the headers to send with every request (every
-        request except registration, for example, request to obtain a peer's verified
-        public information or to send a message). 
-        
-        The header must prove to the server which user is making the request, and must work with the server's get_caller.
-
-        You are given the details of the request, so your proof can cover this
-        exact request if your design needs it:
-          method  "GET" or "POST"
-          path    e.g. "/receive"
-          body    the exact bytes of the request body (b"" if there is none)
-        """
-
-        # 1. Produce whatever proves this request came from you, using your
-        #    long-term key(s) loaded in load_keys. Think about what stops
-        #    someone replaying a copy of it later.
-
-        # 2. Return it as headers (a dict of strings). Header values must be
-        #    strings, so use b64e(...) for any bytes. Include whatever
-        #    get_caller needs to identify you and check the proof.
-        #raise NotImplementedError("TODO: auth_headers")
-        return {"X-Client-Id": self.client_id}
+        return {
+            "X-Client-Id": self.client_id,
+            "X-Timestamp": ts,
+            "X-Nonce": b64e(nonce),
+            "X-Signature": b64e(sig),
+        }
 
     # ----------------------------------------------------------------------
-    # PROVIDED - MAY MODIFY: connecting
+    # Registration
     # ----------------------------------------------------------------------
 
     def connect(self) -> None:
