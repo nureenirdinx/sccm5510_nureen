@@ -321,13 +321,14 @@ def handle_send(req: Request) -> dict:
     return {"status": "queued"}
 
 
-
 def handle_receive(req: Request) -> dict:
     """GET /receive - hand over and clear the caller's mailbox. Provided.
 
     Authenticates the caller (get_caller) and returns the envelopes waiting for
     them, emptying the mailbox. The client's background poller calls this about
     once a second, which is how messages arrive without user action."""
+
+    print(MAILBOXES)
 
     caller = get_caller(req)
     with LOCK:
@@ -378,7 +379,7 @@ def check_registration(client_id: str, name: str, public_info: dict) -> None:
 
     # 3. If anything is wrong, raise APIError(400, ...). Otherwise return
     #    (handle_register will store the user).
-    raise NotImplementedError("TODO: check_registration")
+    #raise NotImplementedError("TODO: check_registration")
 
 
 
@@ -398,7 +399,7 @@ def check_envelope(caller: str, envelope: dict) -> None:
     # 2. If they do not match, raise APIError(403, ...) so a user cannot send
     #    messages in another user's name. Add any other checks your design
     #    needs. Otherwise return (handle_send will queue the message).
-    raise NotImplementedError("TODO: check_envelope")
+    #raise NotImplementedError("TODO: check_envelope")
 
 
 
@@ -485,9 +486,10 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("POST")
 
     def log_message(self, fmt, *args):
-        """Print a short log line for each request."""
-        print(f"[server] {self.address_string()} {fmt % args}")
-
+        """Print a short log line for each request, including the client's source port."""
+        host, port = self.client_address
+        print(f"[server] {host}:{port} {fmt % args}")
+        
 
 # ===========================================================================
 # PROVIDED - DO NOT MODIFY (you may add arguments)
