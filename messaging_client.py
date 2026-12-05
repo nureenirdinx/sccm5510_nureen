@@ -179,7 +179,7 @@ class MessagingClient:
         if resp.status_code != 200:
             raise ServerError(resp.status_code, reply.get("error", "unknown error"))
         return reply
-        
+
     # ------------------------------------------------------------------
     # Task 1 — keys
     # ------------------------------------------------------------------
@@ -324,42 +324,47 @@ class MessagingClient:
 
 
     def verify_contact_keys(self, peer_id: str, record: dict) -> dict:
-        """
-        Check that a record returned by GET /lookup/<peer_id> genuinely belongs
-        to peer_id, and return the verified public information. Raise
-        SecurityError if any check fails. 
+        info = record.get("public_info") or {}
+        try:
+            sign_pub = b64d(info["sign_pub"])
+            agree_pub = b64d(info["agree_pub"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise SecurityError("peer record missing/invalid public keys")
 
-        peer_id was obtained out of band, so it is the one thing here you can
-        trust. The record comes from the server, which may be lying. The record
-        is {"client_id": ..., "name": ..., "public_info": {...}}. Note the
-        server just echoes back the ID you asked for, so checking
-        record["client_id"] == peer_id proves nothing.
-        """
-        # 1. Pull the public information out of the record.
+        if not self.insecure:
+            digest = hashlib.sha256(
+                encode_fields("client-id", sign_pub, agree_pub)
+            ).digest()
+            expected = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+            if expected != peer_id:
+                raise SecurityError("public keys do not match peer ID")
 
-        # 2. Check it really belongs to peer_id. Think about how peer_id relates
-        #    to the keys (this is the check you designed in create_identity).
-        #    Raise SecurityError if the check fails.
-
-        # 3. Return the verified public information.
-        #raise NotImplementedError("TODO: verify_contact_keys")
-
-
+        return info
+    # ------------------------------------------------------------------
+    # Task 3 — key agreement
+    # ------------------------------------------------------------------
+    
     def agree_key(self, peer_id: str, peer_info: dict) -> bytes:
-        """
-        Agree a shared symmetric key with peer_id, whose verified public
-        information is peer_info (from verify_contact_keys). The server must not
-        be able to learn this key. 
-        """
-        # 1. Use your own long-term key(s) and the peer's public information to
-        #    compute a shared secret that only the two of you can compute.
+        try:
+            peer_pub = X25519PublicKey.from_public_bytes(
+                b64d(peer_info["agree_pub"])
+            )
+        except (KeyError, ValueError):
+            raise SecurityError("invalid peer agree_pub")
 
-        # 2. Turn that secret into a symmetric key (do not use the raw shared
-        #    secret directly as a key; derive a key from it).
+        shared = self.agree_priv.exchange(peer_pub)
 
-        # 3. Store the key in self.state (keyed by peer_id) so you do not have
-        #    to repeat this, and so it survives a restart. Then return it.tImplementedError("TODO: agree_key")
-        #raise NotImplementedError("TODO: agree_key")
+        # Bind both IDs into the KDF. Sort so both peers derive identically
+        # regardless of who calls this first.
+        info = encode_fields("msg-key-v1", *sorted([self.client_id, peer_id]))
+        key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(shared)
+
+        self.state["keys"][peer_id] = b64e(key)
+        self.save_state()
+        return key
+
+
+   
 
 
     def send_message(self, peer_id: str, text: str) -> None:
