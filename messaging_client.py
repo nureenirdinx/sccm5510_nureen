@@ -12,141 +12,40 @@ def dprint(*args, **kwargs):
     # Print the location prefix followed by your standard print arguments
     print(f"[{filename}:{info.lineno}]", *args, **kwargs)
 
-"""
-messaging_client.py - SKELETON
-
-A command-line messaging client. Each user runs their own copy, with their
-own state file holding their keys and anything else the client must remember.
-
-HOW THIS SKELETON WORKS
------------------------
-The user interface, the background polling thread, saving
-state, and sending HTTP requests is provided and works. The security-critical
-methods are not: each one raises NotImplementedError, so the client will not
-run until you have written them. Each method's docstring says what it must
-achieve. It is up to you how to achieve each goal.
-
-Sections are marked as follows:
-
-  PROVIDED - DO NOT MODIFY   The user interface and polling loop. The
-                             functionality test script reads the output of
-                             these functions. Changing them may cause the
-                             test to fail.
-  PROVIDED - MAY MODIFY      Working plumbing. Change it if your design needs to.
-  TODO                       Not written yet. Raises NotImplementedError.
 
 
 
-PROTOCOL FLOW
--------------
-The skeleton supports secure messaging protocols of the following general
-shape. The exact design is yours; this shows how the pieces fit together and
-which function you write for each step. Alice is sending a message to Bob.
 
-  1. Client identity. The client generates its long-term keys and obtains a
-     client ID. Clients exchange IDs out of band.
-       -> Complete create_identity (client); load_keys (client)
-
-  2. Secure channel to the server. The client establishes a secure channel
-     and checks it is talking to the genuine server. Once a secure channel is established,
-     the server authenticates EVERY request a client makes, including lookups and sending. (SR1, SR2)
-       -> Complete setup_server_security (server); URL_SCHEME (client); server_options (client); auth_headers (client); get_caller (server)
-
-  3. Register. The client registers its ID and public information.
-       -> Complete check_registration (server); registration on the client-side happens in create_identity and the provided register function
-
-  4. Look up a peer. The client asks the server for Bob's public information
-     and verifies it really belongs to the ID it was given out of band.
-       -> Complete verify_contact_keys (client)
-
-  5. Agree a key. The client agrees a shared secret key with Bob, relayed
-     through the server but not learnable by it. The exchange is
-     authenticated, so each side knows who it is talking to. (SR3, SR4)
-       -> Complete agree_key (client), and any helpers you add
-
-  6. Exchange messages. The two clients exchange messages through the server,
-     encrypted and authenticated under the shared key, so the server sees
-     only ciphertext. (SR5)
-       -> Complete send_message (client); handle_envelope (client); unprotect_message (client)
-
-This flow covers sending a first message. Your code must also handle
-receiving messages, offline delivery, and continuing after a restart.
-
-In this script, you must modify the following sections of code (described in the protocol flow above):
-    - Add imports
-    - Define URL scheme
-    - create_identity function
-    - load_keys function
-    - server_options function
-    - auth_headers function
-    - verify_contact_keys function
-    - agree_key function
-    - send_message function
-    - handle_envelope function
-    - unprotect_message function
-
-You may also add new methods, attributes and helper functions if you wish.
-
-Command-line arguments (DO NOT rename or remove; you may add new ones):
-  --host      server hostname (default: localhost)
-  --port      server port (default: 8443)
-  --state     file holding this user's state (required)
-  --name      username (required the first time a state file is created)
-  --insecure  run with security measures weakened, for Part 2
-Any files your client creates or reads must be in the current working
-directory, and the client must not ask the user for any input at start-up.
-
-INSECURE MODE (Part 2)
-----------------------
-When the client is started with --insecure, self.insecure is True in every
-method. Use it to disable or weaken the specific defences your Part 2 attacks
-target, for example:
-
-    if not self.insecure:
-        ...verify the sender's signature...
-
-Everything else must keep working in insecure mode. If insecure mode changes
-how the client and server talk to each other (for example, dropping TLS),
-start BOTH with --insecure. The server URL is built from URL_SCHEME in
-__init__, so change it there if your insecure mode needs a different scheme.
-Document exactly what insecure mode changes in your README.
-"""
 
 import argparse
 import base64
+import hashlib
 import json
 import os
+import secrets
 import sys
 import threading
-import requests
+import time
 import traceback
 
-# ===========================================================================
-# TODO: Add any imports you need here.
-# You may use any standard Python libraries.
-# You must use cryptography.io for all cryptographic functions.
-# Your implementation must work on SCC machines.
-# ===========================================================================
+import requests
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
-POLL_INTERVAL = 1.0   # seconds between mailbox checks
-
-
-# ===========================================================================
-# TODO: define the URL scheme the client uses to reach the server.
-# "http" is a plain, unprotected connection and does NOT meet SR1.
-# Change this to match the secure channel your server provides in
-# setup_server_security.
-# ===========================================================================
-
-URL_SCHEME = "http"
+POLL_INTERVAL = 1.0
+URL_SCHEME = "https"
+SERVER_CERT_FILE = "server_cert.pem"
 
 
 
-# ===========================================================================
-# PROVIDED - MAY MODIFY: helpers (identical to those in the server)
-# Add any additional helper functions you need here.
-# ===========================================================================
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def b64e(data: bytes) -> str:
     """Bytes -> base64 text, for putting keys, signatures etc. into JSON."""
@@ -179,8 +78,7 @@ class SecurityError(Exception):
 
 class ServerError(Exception):
     """Raised by _request when the server returns an error."""
-
-    def __init__(self, status: int, message: str):
+     def __init__(self, status: int, message: str):
         super().__init__(f"server returned {status}: {message}")
         self.status = status
 
@@ -292,67 +190,61 @@ class MessagingClient:
     # ----------------------------------------------------------------------
 
     def create_identity(self, name: str) -> None:
-        # 1. Generate this user's long-term key pair(s).
-        # <your key generation here>
+        sign_priv = Ed25519PrivateKey.generate()
+        agree_priv = X25519PrivateKey.generate()
 
-        # 2. Store everything in self.state as JSON-friendly values.
-        #    Private keys are saved as base64 text with b64e(...) and rebuilt
-        #    by load_keys. 
-        # public_info holds ONLY public values: it is sent to the server and to other users.
-        
+        sign_priv_bytes = sign_priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        agree_priv_bytes = agree_priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        sign_pub_bytes = sign_priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        agree_pub_bytes = agree_priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+
         self.state.update({
-            "identity_priv": "",      # b64e(...) of each long-term private key
-            "public_info": {},        # the public values others need (public keys, etc.)
-            "peers": {},              # a dictionary storing the verified public information of other peers you have connected to
-            "keys": {},               # a dictionary storing the shared key you have agreed with each peer (as b64e text)
+            "identity_sign_priv": b64e(sign_priv_bytes),
+            "identity_agree_priv": b64e(agree_priv_bytes),
+            "public_info": {
+                "sign_pub": b64e(sign_pub_bytes),
+                "agree_pub": b64e(agree_pub_bytes),
+            },
+            "peers": {},
+            "keys": {},
         })
 
-        # 3. Set the client ID: a whitespace-free string you share out of band,
-        #    which must never change for this user. Think about how another
-        #    user, given this ID, could check that keys claiming to be yours
-        #    really are (see verify_contact_keys).
-        # self.state["client_id"] = b64e(public_key_bytes)   # temporary — replace with a hash later
-        self.state["client_id"] = secrets.token_hex(16)   # e.g. "a3f9c2..."
+        # Task 2 — client_id is a hash of the public keys.
+        digest = hashlib.sha256(
+            encode_fields("client-id", sign_pub_bytes, agree_pub_bytes)
+        ).digest()
+        self.state["client_id"] = (
+            base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        )
 
-        # 4. Rebuild the key objects (and run on every later start too).
         self.load_keys()
-    
-        #raise NotImplementedError("TODO: create_identity")
 
     def load_keys(self) -> None:
-        """
-        Rebuild your key objects from the values saved in self.state.
+        self.sign_priv = Ed25519PrivateKey.from_private_bytes(
+            b64d(self.state["identity_sign_priv"])
+        )
+        self.agree_priv = X25519PrivateKey.from_private_bytes(
+            b64d(self.state["identity_agree_priv"])
+        )
 
-        Keys are saved as base64 text, but signing and key agreement need key
-        objects from the cryptography library. This function turns the saved
-        text back into those objects. It runs on every start (and once at the
-        end of create_identity). Do NOT generate new keys here.
-        """
-        # 1. Read each saved private key back from self.state (it is base64
-        #    text; use b64d(...) to get the bytes).
-        # <read your saved key material here>
+    # ------------------------------------------------------------------
+    # Task 7 — TLS pinning (client side)
+    # ------------------------------------------------------------------
 
-        # 2. Turn each one back into a key object from the cryptography library
-        #    (for example, with a method such as from_private_bytes), and store
-        #    it on self so your other methods can use it.
-        # self.<your key> = ...
-
-        # 3. If your other methods need the matching public keys handy (for
-        #    example to build public_info or to compute the client ID), you can
-        #    derive and store those here too.
-
-        #raise NotImplementedError("TODO: load_keys")
-        pass
-
-
-
-    # ----------------------------------------------------------------------
-    # TODO: Secure the connection to the server in functions server_options and auth_headers.
-    # This is necessary to complete protocol flow steps 2 and 3.
-    # server_options tells requests how to check it is talking to the genuine server (SR1). 
-    # auth_headers proves to the server which user is making each request (SR2). 
-    # _request calls both functions for you on every request, so you never call them directly.
-    # ----------------------------------------------------------------------
 
     def server_options(self) -> dict:
         """
