@@ -365,74 +365,75 @@ class MessagingClient:
         return key
 
     def send_message(self, peer_id: str, text: str) -> None:
-        """
-        Send text (the message) to peer_id. Called whenever the user types a
-        message. Messages of up to 300 characters must work. 
-        """
-        # 1. If you have no shared key with peer_id yet: look them up
-        #    (GET /lookup/<peer_id>), verify their keys (verify_contact_keys),
-        #    and agree a key (agree_key).
+        if peer_id not in self.state["keys"]:
+            record = self._request("GET", f"/lookup/{peer_id}")
+            peer_info = self.verify_contact_keys(peer_id, record)
+            self.agree_key(peer_id, peer_info)
 
-        # 2. Encrypt and authenticate the text with that key, so only peer_id
-        #    can read it and any change is detected. Never reuse a nonce/IV with
-        #    the same key, and use an authenticated mode (not ECB, not plain
-        #    CBC/CTR).
+        if self.insecure:
+            # Plaintext — enables Attack C demo.
+            env = {"from": self.client_id, "to": peer_id, "text": text}
+        else:
+            key = b64d(self.state["keys"][peer_id])
+            nonce = os.urandom(12)
+            aad = encode_fields("msg-v1", self.client_id, peer_id)
+            ct = AESGCM(key).encrypt(nonce, text.encode("utf-8"), aad)
+            env = {
+                "from": self.client_id,
+                "to": peer_id,
+                "nonce": b64e(nonce),
+                "ciphertext": b64e(ct),
+            }
 
-        # 3. Put it in an envelope (a dict) that includes "from" (your client
-        #    ID) and "to" (peer_id), plus whatever the recipient needs to
-        #    decrypt it, and send it with POST /send.
-        # raise NotImplementedError("TODO: send_message")
-
-        env = {"from" : self.client_id, "to": peer_id, "status_code":200, "text": text}
         self._request("POST", "/send", env)
-        
+
     # ------------------------------------------------------------------
     # Task 4 — receive / decrypt
     # ------------------------------------------------------------------
 
 
-    def handle_envelope(self, envelope: dict):
-        """
-        Process one envelope collected from the server. The provided polling
-        code calls this once for each incoming envelope.
+     def handle_envelope(self, envelope: dict):
+        if envelope.get("to") != self.client_id:
+            raise SecurityError(f"envelope to {envelope.get('to')!r} is not for me")
 
-        Return the message text for a normal message (it is shown to the user),
-        or None for anything the user does not need to see. Raise SecurityError
-        if the envelope fails a check or is of a type you do not expect (it is
-        shown as rejected).
-        """
-        # 1. Check the envelope is addressed to you ("to" is your client ID).
+        # Lazy key agreement: if we don't have a shared key with the sender
+        # yet (e.g. this is the first message in the conversation and we've
+        # never sent to them), derive it now via the same static-static
+        # X25519 + HKDF exchange.
+        if not self.insecure:
+            sender = envelope.get("from")
+            if sender and sender not in self.state["keys"]:
+                record = self._request("GET", f"/lookup/{sender}")
+                peer_info = self.verify_contact_keys(sender, record)
+                self.agree_key(sender, peer_info)
 
-        # 2. Decide what kind of envelope it is. If your design sends any
-        #    key-setup envelopes (see agree_key), handle those here and return
-        #    None. You may add a helper function for that.
+        return self.unprotect_message(envelope)
 
-        # 3. For a normal message, call unprotect_message and return the text.
-        #raise NotImplementedError("TODO: handle_envelope")
+   def unprotect_message(self, envelope: dict) -> str:
+        if self.insecure:
+            return envelope.get("text", "<missing>")
 
-        if envelope["to"] == self.client_id:
-            text = self.unprotect_message(envelope)
-            return text
+        sender = envelope.get("from")
+        key_b64 = self.state["keys"].get(sender)
+        if not key_b64:
+            raise SecurityError(f"no shared key with {sender}")
 
-    def unprotect_message(self, envelope: dict) -> str:
-        """
-        Recover the text from a message envelope. Return the text only if every
-        check passes; otherwise raise SecurityError. 
-        """
-        # 1. Find the shared key for the sender ("from"). If you have no key for
-        #    them, this message cannot be for an agreed conversation: raise
-        #    SecurityError.
+        try:
+            nonce = b64d(envelope["nonce"])
+            ct = b64d(envelope["ciphertext"])
+        except (KeyError, ValueError):
+            raise SecurityError("malformed encrypted envelope")
 
-        # 2. Decrypt and check the message with that key. If the authentication
-        #    check fails (the message was changed in transit), raise
-        #    SecurityError.
+        aad = encode_fields("msg-v1", sender, self.client_id)
+        try:
+            pt = AESGCM(b64d(key_b64)).decrypt(nonce, ct, aad)
+        except Exception:
+            raise SecurityError("decryption / authentication failed")
 
-        # 3. Return the recovered text.
-        #raise NotImplementedError("TODO: unprotect_message")
-        return envelope["text"]
+        return pt.decode("utf-8")
 
     # ----------------------------------------------------------------------
-    # PROVIDED - DO NOT MODIFY: collecting messages
+    # Polling (provided)
     # ----------------------------------------------------------------------
 
     def poll_once(self) -> list:
