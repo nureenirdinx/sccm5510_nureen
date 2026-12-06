@@ -187,31 +187,50 @@ MAILBOXES = {}           # client ID -> list of envelopes waiting for collection
 
 def setup_server_security(httpd: ThreadingHTTPServer, host: str) -> ThreadingHTTPServer:
     """
-    Protect the channel between the server and its clients, and return the
-    (modified) server. Called once by main, before the server starts accepting
-    connections. 
-
-    host is the hostname clients will use to reach the server.
+    Generate a self-signed cert for `host` (once; reused on restart), then wrap
+    the server socket in TLS. In --insecure, return the plain server.
     """
-    # 1. Set up whatever your chosen secure protocol needs. If the server
-    #    proves its identity with external data, create the data and any 
-    #    cryptographic keys here. 
+    if INSECURE:
+        return httpd
 
-    # 2. Create any files in the current working directory, only if they are
-    #    missing, and reuse them if they already exist (so the identity does
-    #    not change each start). Keep private files private; clients will need
-    #    the public part (see the client's server_options).
+    if not (os.path.exists(SERVER_CERT_FILE) and os.path.exists(SERVER_KEY_FILE)):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host or "localhost")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=365))
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName(host or "localhost")]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
 
-    # 3. Wrap httpd so the connection is protected, and return it.
-    raise NotImplementedError("TODO: setup_server_security")
+        with open(SERVER_KEY_FILE, "wb") as f:
+            f.write(key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            ))
+        os.chmod(SERVER_KEY_FILE, 0o600)
 
+        with open(SERVER_CERT_FILE, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
 
-# ===========================================================================
-# TODO: Identify the user making a request in function get_caller.
-# This is the server's side of SR2, and runs on EVERY request except
-# registration. It checks the proof added by the client's auth_headers; the
-# two functions must match.
-# ===========================================================================
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(SERVER_CERT_FILE, SERVER_KEY_FILE)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    return httpd
+
+# ---------------------------------------------------------------------------
+# Task 5 — caller identification (server side of signed requests)
+# ---------------------------------------------------------------------------
 
 
 def get_caller(req: Request) -> str:
