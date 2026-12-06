@@ -400,53 +400,32 @@ ROUTES = {
 
 
 def check_registration(client_id: str, name: str, public_info: dict) -> None:
-    """
-    Check a new user's registration before it is stored. Raise APIError(400,
-    ...) if it should be refused. 
+    try:
+        sign_pub  = b64d(public_info["sign_pub"])
+        agree_pub = b64d(public_info["agree_pub"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise APIError(400, "public_info must contain sign_pub and agree_pub (b64)")
 
-    public_info is the public information the client sent (see the client's
-    create_identity). Not called when a user restarts a client with identical
-    details.
+    if not INSECURE:
+        digest = hashlib.sha256(
+            encode_fields("client-id", sign_pub, agree_pub)
+        ).digest()
+        expected = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        if expected != client_id:
+            raise APIError(400, "client ID does not match public keys")
 
-    Why this matters: without this check, anyone who learns Bob's client ID
-    could register it first with their own public information, locking Bob out.
-    (This does not replace the clients' own checks: clients still verify keys in verify_contact_keys.)
-    """
-    # 1. Check public_info is well formed (the fields your clients expect are
-    #    present and the right type).
-
-    # 2. Check it really belongs to client_id: the same relationship between
-    #    the ID and the keys that a client checks in verify_contact_keys.
-
-    # 3. If anything is wrong, raise APIError(400, ...). Otherwise return
-    #    (handle_register will store the user).
-    #raise NotImplementedError("TODO: check_registration")
-
-
+# ===========================================================================
+# Task 6 — envelope access control
+# ===========================================================================
+      
 
 def check_envelope(caller: str, envelope: dict) -> None:
-    """
-    Check an envelope before handle_send queues it. Raise APIError(403, ...)
-    if it should be refused. 
-
-    caller is the client ID returned by get_caller: the user who proved they
-    sent this request. The envelope's "from" field is written by the client.
-
-    This is access control at the server. Recipients must still check for
-    themselves who a message came from (see the client's unprotect_message).
-    """
-    # 1. Compare the envelope's "from" field with caller.
-
-    # 2. If they do not match, raise APIError(403, ...) so a user cannot send
-    #    messages in another user's name. Add any other checks your design
-    #    needs. Otherwise return (handle_send will queue the message).
-    #raise NotImplementedError("TODO: check_envelope")
-
-
-
-
-
-
+    if INSECURE:
+        return
+    if not isinstance(envelope, dict):
+        raise APIError(400, "envelope must be a JSON object")
+    if envelope.get("from") != caller:
+        raise APIError(403, "envelope from does not match caller")
 
 # ===========================================================================
 # PROVIDED - MAY MODIFY: HTTP 
