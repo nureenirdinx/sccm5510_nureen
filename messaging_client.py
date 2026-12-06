@@ -1,21 +1,23 @@
-import inspect
-import os
+   """
+messaging_client.py — secure command-line messaging client.
 
-import secrets
+Security design summary
+-----------------------
+- Identity: Ed25519 signing key + X25519 agreement key, generated once.
+- Client ID: base64url(sha256("client-id" || sign_pub || agree_pub)).
+- Server auth: every authenticated request is signed with Ed25519 over
+  ("auth-v1", method, path, timestamp, nonce, body); server verifies
+  against the registered sign_pub, rejects stale timestamps and reused nonces.
+- Peer verify: on /lookup, recompute client_id from returned keys; refuse
+  on mismatch (blocks a lying server).
+- Key agreement: static-static X25519 + HKDF-SHA256, bound to both IDs in
+  sorted order so both sides derive the same key.
+- Messages: AES-GCM with a fresh 12-byte nonce; AAD binds "from" and "to"
+  so neither can be swapped on the wire.
+- Transport: HTTPS with a pinned server_cert.pem (SR1).
 
-def dprint(*args, **kwargs):
-    # Get the caller's stack frame (1 step back from dprint)
-    caller_frame = inspect.currentframe().f_back
-    info = inspect.getframeinfo(caller_frame)
-    filename = os.path.basename(info.filename)
-    
-    # Print the location prefix followed by your standard print arguments
-    print(f"[{filename}:{info.lineno}]", *args, **kwargs)
-
-
-
-
-
+--insecure weakens each of the above; see per-function guards.
+"""
 
 import argparse
 import base64
@@ -42,28 +44,19 @@ URL_SCHEME = "https"
 SERVER_CERT_FILE = "server_cert.pem"
 
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 def b64e(data: bytes) -> str:
-    """Bytes -> base64 text, for putting keys, signatures etc. into JSON."""
     return base64.b64encode(data).decode("ascii")
 
 
 def b64d(text: str) -> bytes:
-    """Base64 text -> bytes. Raises ValueError on invalid input."""
     return base64.b64decode(text.encode("ascii"), validate=True)
 
 
 def encode_fields(label: str, *fields) -> bytes:
-    """Encode several values into one unambiguous byte string.
-
-    Useful whenever you sign, hash or authenticate more than one value at
-    once. Each field is length-prefixed, so ("ab", "c") and ("a", "bc")
-    encode differently. The label lets you keep different uses apart.
-    """
     out = bytearray()
     for item in (label, *fields):
         if isinstance(item, str):
@@ -73,53 +66,25 @@ def encode_fields(label: str, *fields) -> bytes:
 
 
 class SecurityError(Exception):
-    """Raise this whenever a security check fails."""
+    """Raised whenever a security check fails."""
 
 
 class ServerError(Exception):
-    """Raised by _request when the server returns an error."""
-     def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str):
         super().__init__(f"server returned {status}: {message}")
         self.status = status
 
 
-
-
-# ===========================================================================
+# ---------------------------------------------------------------------------
 # The client
-# ===========================================================================
-
+# ---------------------------------------------------------------------------
 
 class MessagingClient:
 
-    # ----------------------------------------------------------------------
-    # PROVIDED - MAY MODIFY: set-up client and create self.state
-    # ----------------------------------------------------------------------
-
     def __init__(self, host: str, port: int, state_path: str, name: str = None,
                  insecure: bool = False):
-        """Set up a client object. You do not call this yourself. Instead, Python runs
-        it automatically when main creates the client with
-        MessagingClient(...). It is the entry point into your code.
-
-        What it does:
-        - Stores the connection details (self.server_url is built from
-          URL_SCHEME).
-        - Decides whether this is a new user or a returning one, by checking
-          whether the state file already exists:
-            * New user (no state file): creates a fresh self.state and calls
-              your create_identity(name) to generate the user's keys and ID,
-              then saves the state file.
-            * Returning user (state file exists): loads the saved state from
-              the file and calls your load_keys() to rebuild the key objects.
-   
-        self.state is a dictionary holding everything the client remembers
-        between runs. It is saved to the state file as JSON by save_state, so
-        store only JSON-friendly values in it (use b64e for bytes). self.lock
-        guards self.state, because the background polling thread and the
-        command loop both use it.
-        """
-        self.server_url = f"{URL_SCHEME}://{host}:{port}"
+        scheme = "http" if insecure else URL_SCHEME
+        self.server_url = f"{scheme}://{host}:{port}"
         self.state_path = state_path
         self.insecure = insecure
         self.lock = threading.RLock()
@@ -138,21 +103,12 @@ class MessagingClient:
 
     @property
     def client_id(self) -> str:
-        """Your own client ID, short for self.state["client_id"]. Because it is
-        a @property, use it as self.client_id (no brackets)."""
         return self.state["client_id"]
 
     def public_info(self) -> dict:
-        """Return the public information stored by your create_identity function, 
-        to send to the server. This is whatever other users need to communicate securely
-        with the client; it must contain only public values, never a private key."""
         return self.state["public_info"]
 
     def save_state(self) -> None:
-        """Save self.state to the state file, so it survives a restart. Call
-        this after changing anything in self.state that must be remembered,
-        such as a newly agreed key. (It writes to a temporary file and renames,
-        so a crash cannot leave the file half-written.)"""
         with self.lock:
             tmp = self.state_path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -184,7 +140,6 @@ class MessagingClient:
     # Task 1 — keys
     # ------------------------------------------------------------------
 
-    
     def create_identity(self, name: str) -> None:
         sign_priv = Ed25519PrivateKey.generate()
         agree_priv = X25519PrivateKey.generate()
@@ -241,7 +196,6 @@ class MessagingClient:
     # Task 7 — TLS pinning (client side)
     # ------------------------------------------------------------------
 
-
     def server_options(self) -> dict:
         if self.insecure:
             return {}
@@ -251,7 +205,7 @@ class MessagingClient:
     # Task 5 — signed requests (client side)
     # ------------------------------------------------------------------
 
-     def auth_headers(self, method: str, path: str, body: bytes) -> dict:
+    def auth_headers(self, method: str, path: str, body: bytes) -> dict:
         if self.insecure:
             # Insecure: only claim identity, no proof (enables Attack A/E demos).
             return {"X-Client-Id": self.client_id}
@@ -268,27 +222,15 @@ class MessagingClient:
             "X-Signature": b64e(sig),
         }
 
-    # ----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Registration
-    # ----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def connect(self) -> None:
-        """Run once when the client starts. Registers this user with the
-        server so others can find them. (Called for you by main.)"""
         self.register()
         self.authenticate()
 
     def register(self) -> None:
-        """Send this user's ID, name and public information to the server, so
-        it can be stored in the directory and looked up by others.
-
-        This runs on normal restarts as well as the first start. Sending the
-        same registration again is harmless: the server sees it already has
-        these details and accepts it. (This also means the user is re-added
-        automatically if the server itself has restarted.) Sent with
-        authenticated=False, because the server cannot authenticate a user it
-        has not registered yet. You should not need to change this."""
-
         self._request("POST", "/register", {
             "client_id": self.state["client_id"],
             "name": self.state["name"],
@@ -296,32 +238,11 @@ class MessagingClient:
         }, authenticated=False)
 
     def authenticate(self) -> None:
-        """Optional extra step after registering, if your design needs one
-        (for example, a separate login before making other requests). Does
-        nothing by default, and most designs do not need it."""
+        pass
 
-
-    # ----------------------------------------------------------------------
-    # TODO: Talk to other users, in functions verify_contact_keys, agree_key,
-    # send_message, handle_envelope and unprotect_message.
-    # This is necessary to complete protocol flow steps 4, 5 and 6.
-    #
-    # When you first message a peer, you:
-    #    - obtain their ID out-of-band 
-    #    - look them up via the server 
-    #    - verify their keys (verify_contact_keys) 
-    #    - agree a shared key with them (agree_key)
-    
-    # You protect and send messages with the shared key (send_message)
-    
-    # Incoming envelopes arrive through the polling loop:
-    #    - handle_envelope decides what each one is
-    #    - unprotect_message recovers the text of a message
-    
-    # Store agreed keys in self.state so they survive a restart. 
-    # You may add helper functions in this section.
-    # ----------------------------------------------------------------------
-
+    # ------------------------------------------------------------------
+    # Task 2 — peer key verification (client side)
+    # ------------------------------------------------------------------
 
     def verify_contact_keys(self, peer_id: str, record: dict) -> dict:
         info = record.get("public_info") or {}
@@ -364,6 +285,10 @@ class MessagingClient:
         self.save_state()
         return key
 
+    # ------------------------------------------------------------------
+    # Task 4 — send encrypted message
+    # ------------------------------------------------------------------
+
     def send_message(self, peer_id: str, text: str) -> None:
         if peer_id not in self.state["keys"]:
             record = self._request("GET", f"/lookup/{peer_id}")
@@ -391,8 +316,7 @@ class MessagingClient:
     # Task 4 — receive / decrypt
     # ------------------------------------------------------------------
 
-
-     def handle_envelope(self, envelope: dict):
+    def handle_envelope(self, envelope: dict):
         if envelope.get("to") != self.client_id:
             raise SecurityError(f"envelope to {envelope.get('to')!r} is not for me")
 
@@ -409,7 +333,7 @@ class MessagingClient:
 
         return self.unprotect_message(envelope)
 
-   def unprotect_message(self, envelope: dict) -> str:
+    def unprotect_message(self, envelope: dict) -> str:
         if self.insecure:
             return envelope.get("text", "<missing>")
 
@@ -432,22 +356,11 @@ class MessagingClient:
 
         return pt.decode("utf-8")
 
-    # ----------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Polling (provided)
-    # ----------------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def poll_once(self) -> list:
-        """Check the server once for new messages and hand each to your
-        handle_envelope. You should not need to change this.
-
-        What your handle_envelope returns decides what happens:
-          - a string -> shown to the user as a message
-          - None     -> nothing shown (e.g. a key-setup envelope you handled)
-          - raises SecurityError -> shown as "rejected"
-
-        Runs in the background about once a second, so messages appear without
-        the user doing anything. It holds self.lock while calling your code, so
-        you do not need to lock inside handle_envelope."""
         events = []
         for envelope in self._request("GET", "/receive")["envelopes"]:
             sender = str(envelope.get("from", "?"))
@@ -457,43 +370,20 @@ class MessagingClient:
                 if text is not None:
                     events.append({"kind": "message", "from": sender, "text": text})
             except (SecurityError, ServerError, KeyError, ValueError, TypeError) as e:
-                events.append({"kind": "rejected", "from": sender, "detail": f"{type(e).__name__}: {e}"})
+                events.append({"kind": "rejected", "from": sender,
+                               "detail": f"{type(e).__name__}: {e}"})
         return events
 
 
-# ===========================================================================
-# PROVIDED - DO NOT MODIFY: user interface
-# This is the command-line interface: how the user types commands and how
-# messages are shown. It is provided so you can focus on the security parts.
-# The functionality test script reads the exact output of the ui_ functions
-# below, so do not change them. You may CALL ui_info and ui_error from your
-# own code to show the user a note or an error.
-# ===========================================================================
+# ---------------------------------------------------------------------------
+# UI (provided)
+# ---------------------------------------------------------------------------
 
-
-def ui_identity(client_id: str) -> None:
-    """Print the user's own client ID (shown at start-up and by /whoami)."""
-    print(f"Your client ID: {client_id}", flush=True)
-
-
-def ui_message(sender_id: str, text: str) -> None:
-    """Print a message received from another user."""
-    print(f"\n[from {sender_id}] {text}", flush=True)
-
-
-def ui_rejected(sender_id: str, detail: str) -> None:
-    """Print an envelope that failed a security check (shown as rejected)."""
-    print(f"\n[rejected from {sender_id}] {detail}", flush=True)
-
-
-def ui_info(text: str) -> None:
-    """Show the user an informational note. You may call this from your code."""
-    print(f"* {text}", flush=True)
-
-
-def ui_error(text: str) -> None:
-    """Show the user an error. You may call this from your code."""
-    print(f"! {text}", flush=True)
+def ui_identity(client_id):        print(f"Your client ID: {client_id}", flush=True)
+def ui_message(sender_id, text):   print(f"\n[from {sender_id}] {text}", flush=True)
+def ui_rejected(sender_id, detail):print(f"\n[rejected from {sender_id}] {detail}", flush=True)
+def ui_info(text):                 print(f"* {text}", flush=True)
+def ui_error(text):                print(f"! {text}", flush=True)
 
 
 HELP = """Commands:
@@ -505,10 +395,7 @@ HELP = """Commands:
   /quit                   exit"""
 
 
-def poll_forever(client: MessagingClient, stop: threading.Event) -> None:
-    """Background thread: checks for new messages about once a second and
-    displays them, so messages appear without the user doing anything. This
-    calls your poll_once. Runs until the client quits."""
+def poll_forever(client, stop):
     while not stop.is_set():
         try:
             for event in client.poll_once():
@@ -522,24 +409,18 @@ def poll_forever(client: MessagingClient, stop: threading.Event) -> None:
         stop.wait(POLL_INTERVAL)
 
 
-def resolve(client: MessagingClient, target: str) -> str:
-    """Turn a contact alias (from /add) into a client ID. If target is not a
-    saved alias, it is assumed to already be a client ID."""
+def resolve(client, target):
     with client.lock:
         return client.state["contacts"].get(target, target)
 
 
 def main():
-    """Start the client and run the command loop: set up the client, start the
-    background message checker, then read and act on the user's commands until
-    they quit. Provided; you should not need to change it."""
-
     parser = argparse.ArgumentParser(description="Messaging client")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=8443)
-    parser.add_argument("--state", required=True, help="file holding this user's state")
-    parser.add_argument("--name", help="username (required for a new state file)")
-    parser.add_argument("--insecure", action="store_true", help="weaken security (Part 2)")
+    parser.add_argument("--state", required=True)
+    parser.add_argument("--name")
+    parser.add_argument("--insecure", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -563,17 +444,13 @@ def main():
                 continue
             cmd, _, rest = line.partition(" ")
             try:
-                if cmd == "/quit":
-                    break
-                elif cmd == "/help":
-                    print(HELP)
-                elif cmd == "/whoami":
-                    ui_identity(client.client_id)
+                if cmd == "/quit":       break
+                elif cmd == "/help":     print(HELP)
+                elif cmd == "/whoami":   ui_identity(client.client_id)
                 elif cmd == "/add":
                     alias, _, cid = rest.strip().partition(" ")
                     if not alias or not cid.strip():
-                        ui_error("usage: /add <alias> <ID>")
-                        continue
+                        ui_error("usage: /add <alias> <ID>"); continue
                     with client.lock:
                         client.state["contacts"][alias] = cid.strip()
                         client.save_state()
@@ -585,8 +462,7 @@ def main():
                 elif cmd == "/msg":
                     target, _, text = rest.strip().partition(" ")
                     if not text:
-                        ui_error("usage: /msg <alias|ID> <text>")
-                        continue
+                        ui_error("usage: /msg <alias|ID> <text>"); continue
                     client.send_message(resolve(client, target), text)
                 else:
                     ui_error("unknown command, type /help")
