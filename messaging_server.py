@@ -235,39 +235,54 @@ def setup_server_security(httpd: ThreadingHTTPServer, host: str) -> ThreadingHTT
 
 def get_caller(req: Request) -> str:
     """
-    Return the client ID of the user making this request, or raise
-    APIError(401) if the request does not prove who sent it. 
-
-    Called for every request except registration. It must work with the
-    client's auth_headers: whatever that returns arrives here in req.headers.
-    A claimed client ID on its own proves nothing; anyone can send one.
-
-    Why this matters: mailboxes are not encrypted. If the server cannot tell
-    who is asking, anyone could read or empty another user's mailbox.
-
-    Useful information:
-      req.headers                     the headers the client sent
-      req.method, req.path, req.raw_body   the details of this request
-      USERS                           each user's registered public information
+    Return the authenticated caller, or raise APIError(401).
+    Structural checks (headers present, caller registered) always run.
+    Signature + replay checks are skipped in --insecure.
     """
-    # 1. Read the proof the client put in req.headers (see auth_headers), and
-    #    the client ID it claims to be.
-
-    # 2. Look up that user's registered public information in USERS, and check
-    #    the proof against it. Think about what stops someone replaying a copy
-    #    of an earlier request. Hold LOCK while reading shared state.
-
-    # 3. If the proof is valid, return the client ID. If anything is missing or
-    #    fails, raise APIError(401). You may add endpoints to ROUTES if your
-    #    design needs them.
-
-    #raise NotImplementedError("TODO: get_caller")
     claimed = req.headers.get("X-Client-Id")
     if not claimed:
         raise APIError(401, "missing X-Client-Id")
     with LOCK:
-        if claimed not in USERS:
-            raise APIError(401, "unknown caller")
+        user = USERS.get(claimed)
+    if user is None:
+        raise APIError(401, "unknown caller")
+
+    if INSECURE:
+        return claimed
+
+    ts_str    = req.headers.get("X-Timestamp")
+    nonce_str = req.headers.get("X-Nonce")
+    sig_str   = req.headers.get("X-Signature")
+    if not (ts_str and nonce_str and sig_str):
+        raise APIError(401, "missing auth headers")
+
+    try:
+        ts    = int(ts_str)
+        nonce = b64d(nonce_str)
+        sig   = b64d(sig_str)
+    except (ValueError, TypeError):
+        raise APIError(401, "invalid auth header format")
+
+    now = int(time.time())
+    if abs(now - ts) > AUTH_WINDOW_SECONDS:
+        raise APIError(401, "timestamp outside allowed window")
+
+    with LOCK:
+        # prune old nonces
+        for n in list(SEEN_NONCES.keys()):
+            if now - SEEN_NONCES[n] > NONCE_RETENTION_SECONDS:
+                del SEEN_NONCES[n]
+        if nonce in SEEN_NONCES:
+            raise APIError(401, "replayed nonce")
+        SEEN_NONCES[nonce] = ts
+
+    signed = encode_fields("auth-v1", req.method, req.path, ts_str, nonce, req.raw_body)
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(b64d(user["public_info"]["sign_pub"]))
+        pub.verify(sig, signed)
+    except Exception:
+        raise APIError(401, "invalid signature")
+
     return claimed
 
 
