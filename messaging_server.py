@@ -87,20 +87,27 @@ INSECURE changes in your README.
 
 import argparse
 import base64
+import datetime
+import hashlib
 import json
+import os
+import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# ===========================================================================
-# TODO: Add any imports you need here.
-# You may use any standard Python libraries.
-# You must use cryptography.io for all cryptographic functions.
-# Your implementation must work on SCC machines.
-# ===========================================================================
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-
-INSECURE = False      # True when started with --insecure (Part 2)
+INSECURE = False
 MAX_BODY_BYTES = 64 * 1024
+SERVER_CERT_FILE = "server_cert.pem"
+SERVER_KEY_FILE  = "server_key.pem"
+AUTH_WINDOW_SECONDS = 30
+NONCE_RETENTION_SECONDS = 60
 
 
 # ===========================================================================
