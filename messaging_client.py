@@ -340,10 +340,11 @@ class MessagingClient:
                 raise SecurityError("public keys do not match peer ID")
 
         return info
+
     # ------------------------------------------------------------------
     # Task 3 — key agreement
     # ------------------------------------------------------------------
-    
+
     def agree_key(self, peer_id: str, peer_info: dict) -> bytes:
         try:
             peer_pub = X25519PublicKey.from_public_bytes(
@@ -362,10 +363,6 @@ class MessagingClient:
         self.state["keys"][peer_id] = b64e(key)
         self.save_state()
         return key
-
-
-   
-
 
     def send_message(self, peer_id: str, text: str) -> None:
         """
@@ -388,6 +385,10 @@ class MessagingClient:
 
         env = {"from" : self.client_id, "to": peer_id, "status_code":200, "text": text}
         self._request("POST", "/send", env)
+        
+    # ------------------------------------------------------------------
+    # Task 4 — receive / decrypt
+    # ------------------------------------------------------------------
 
 
     def handle_envelope(self, envelope: dict):
